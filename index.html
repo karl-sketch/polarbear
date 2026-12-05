@@ -1,0 +1,990 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>peonies for my pola bear</title>
+<meta name="description" content="a spinning bouquet of ascii peonies">
+<meta name="theme-color" content="#0b0e35">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Ccircle cx='32' cy='32' r='28' fill='%23f28bab'/%3E%3Ccircle cx='32' cy='30' r='19' fill='%23f7a8c0'/%3E%3Ccircle cx='32' cy='28' r='11' fill='%23fcc9d8'/%3E%3Ccircle cx='32' cy='27' r='4' fill='%23e5658f'/%3E%3C/svg%3E">
+<style>
+  :root {
+    --bg: #0b0e35;
+    --bg-glow: #1d2472;
+    --text: #ffc0d4;
+  }
+  html, body {
+    margin: 0;
+    height: 100%;
+    overflow: hidden;
+    background: var(--bg);
+  }
+  body {
+    background: radial-gradient(ellipse 80% 65% at 50% 48%, var(--bg-glow) 0%, #121754 45%, var(--bg) 78%, #06081f 100%);
+    -webkit-tap-highlight-color: transparent;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  canvas {
+    position: fixed;
+    inset: 0;
+    display: block;
+    cursor: grab;
+    touch-action: none;
+  }
+  canvas.dragging { cursor: grabbing; }
+  .line {
+    position: fixed;
+    left: 0;
+    right: 0;
+    text-align: center;
+    font: 13px/1.4 ui-monospace, Menlo, Consolas, "DejaVu Sans Mono", monospace;
+    letter-spacing: 0.28em;
+    color: var(--text);
+    pointer-events: none;
+    transition: opacity 2.5s ease;
+    opacity: 0;
+  }
+  #msg {
+    top: max(22px, env(safe-area-inset-top));
+    text-shadow: 0 0 14px rgba(255, 140, 180, 0.5);
+  }
+  #hint {
+    top: calc(max(22px, env(safe-area-inset-top)) + 24px);
+    font-size: 11px;
+    letter-spacing: 0.2em;
+    color: rgba(255, 192, 212, 0.5);
+  }
+  @media (max-width: 600px) {
+    #msg { font-size: 12px; letter-spacing: 0.22em; }
+    #hint { font-size: 10px; letter-spacing: 0.15em; }
+  }
+</style>
+</head>
+<body>
+<canvas id="c" role="img" aria-label="A bouquet of ASCII-art peonies in pinks, blush, cream and fuchsia, wrapped in a kraft-paper cone tied with a red ribbon, slowly turning against a navy night sky with little pink hearts floating up, and a small polar bear peeking up from the bottom-left corner."></canvas>
+<div id="msg" class="line" aria-live="polite"></div>
+<div id="hint" class="line"></div>
+
+<script>
+/* ======================================================================
+   EASY THINGS TO CHANGE
+   ====================================================================== */
+const MESSAGE = "for my pola bear <3";   // the line at the top ("" to hide it)
+const SHOW_BEAR = true;                  // the little polar bear in the corner
+const SHOW_BOW = true;                   // the ribbon tied around the paper
+const SPIN_SECONDS = 13;                 // how long one full turn of the bouquet takes
+/* ====================================================================== */
+
+(() => {
+  "use strict";
+
+  const TAU = Math.PI * 2;
+  const clamp = (x, a, b) => (x < a ? a : x > b ? b : x);
+  const lerp = (a, b, t) => a + (b - a) * t;
+  const easeOut = (t) => 1 - Math.pow(1 - t, 3);
+  const easeOutBack = (t) => { const c1 = 1.35, c3 = c1 + 1; return 1 + c3 * Math.pow(t - 1, 3) + c1 * Math.pow(t - 1, 2); };
+  const smooth = (a, b, x) => { const t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
+  const fract = (x) => x - Math.floor(x);
+
+  // A freshly arranged bouquet on every visit (the layout is rebuilt from the
+  // same seed on resize, so it keeps its arrangement).
+  const SEED0 = (Math.random() * 2 ** 31) | 0;
+  let seed = SEED0;
+  function rand() {
+    seed = (seed + 0x6d2b79f5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  }
+  const rr = (a, b) => a + (b - a) * rand();
+  const hash3 = (x, y, z) => fract(Math.sin(x * 12.9898 + y * 78.233 + z * 37.719) * 43758.5453);
+
+  const reduceMotion = window.matchMedia && matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const coarse = window.matchMedia && matchMedia("(pointer: coarse)").matches;
+
+  /* ---------------- canvas + character grid ---------------- */
+  const cv = document.getElementById("c");
+  const ctx = cv.getContext("2d");
+  let W, H, dpr, fs, cw, ch, cols, rows, NC, bufC, bufK, zb, FONT;
+  // projection: object units -> pixels; (OX, OY) is where the object origin lands
+  let scale = 1, OX = 0, OY = 0, WF = 0;
+
+  const CHS = [];
+  for (let i = 0; i < 128; i++) CHS[i] = String.fromCharCode(i);
+  const code = (s) => s.charCodeAt(0);
+  const C_HEART = 128; CHS[C_HEART] = "\u2665";
+
+  function resize() {
+    W = window.innerWidth;
+    H = window.innerHeight;
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    cv.width = Math.floor(W * dpr);
+    cv.height = Math.floor(H * dpr);
+    cv.style.width = W + "px";
+    cv.style.height = H + "px";
+    fs = clamp(Math.round(Math.min(W / 95, H / 75)), 8, 13);
+    FONT = `${fs}px ui-monospace, Menlo, Consolas, "DejaVu Sans Mono", monospace`;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.font = FONT;
+    ctx.textBaseline = "middle";
+    cw = ctx.measureText("M").width;
+    ch = fs * 1.14;
+    cols = Math.ceil(W / cw);
+    rows = Math.ceil(H / ch);
+    NC = cols * rows;
+    bufC = new Uint8Array(NC);
+    bufK = new Uint16Array(NC);
+    zb = new Float32Array(NC);
+
+    // narrow screens get a slightly slimmer dome so it fits without clipping
+    const wf = clamp(lerp(0.76, 1, (W / H - 0.5) / 0.35), 0.76, 1);
+    const topPad = 72, botPad = 14;
+    scale = Math.min((H - topPad - botPad) / 2.7, (W * 0.94) / (2.42 * wf));
+    OX = W / 2;
+    OY = topPad + (H - topPad - botPad) / 2 - 0.27 * scale;
+    if (Math.abs(wf - WF) > 0.03) { WF = wf; buildLayout(); }
+    buildGeometry();
+    makeSky();
+  }
+
+  function put(c, r, cc, k) {
+    if (c < 0 || r < 0 || c >= cols || r >= rows) return;
+    const i = r * cols + c;
+    bufC[i] = cc;
+    bufK[i] = k;
+  }
+
+  // Colour registry: every distinct colour gets a small integer id.
+  const colorList = [""];
+  const colorMap = new Map();
+  function col(h, s, l, a = 1) {
+    h = Math.round(h); s = Math.round(clamp(s, 0, 100)); l = Math.round(clamp(l, 0, 100));
+    const ai = Math.round(clamp(a, 0, 1) * 10);
+    const key = (((h + 720) * 101 + s) * 101 + l) * 11 + ai;
+    let idx = colorMap.get(key);
+    if (idx === undefined) {
+      idx = colorList.length;
+      colorList.push(ai >= 10 ? `hsl(${h} ${s}% ${l}%)` : `hsla(${h}, ${s}%, ${l}%, ${ai / 10})`);
+      colorMap.set(key, idx);
+    }
+    return idx;
+  }
+
+  /* ---------------- shading tables ----------------
+     Every surface picks its character + colour from a little table indexed by
+     (sub-material, brightness level). Tables are built once; per frame we only
+     compute a brightness level per cell. */
+  const NB = 6;
+  const TCH = [], TCO = [];
+  function makeSub(chars, h, s, l0, l1) {
+    const base = TCH.length;
+    for (let i = 0; i < NB; i++) {
+      TCH.push(code(chars[i]));
+      TCO.push(col(h, s, lerp(l0, l1, i / (NB - 1))));
+    }
+    return base;
+  }
+
+  /* ---------------- 3D layout (object space; y up, z towards the viewer) ----------------
+     1 unit is roughly the radius of the dome of flowers. */
+  const TIP_Y = -1.62, TIP_R = 0.045, RIM_Y0 = 0.02, BASE_R = 0.78;
+  const TILT = 0.27;              // forward tilt so a bit of the top of the dome shows
+  const LW = [-0.45, 0.62, 0.64]; // light from the upper left, in front
+  { const m = Math.hypot(...LW); LW[0] /= m; LW[1] /= m; LW[2] /= m; }
+
+  const rimY = (a) => RIM_Y0 + 0.3 * Math.sin(a) ** 2 + 0.05 * (1 - Math.cos(a)) + 0.02 * Math.cos(5 * a + 1);
+  const rimR = (a) => (BASE_R + 0.28 * Math.sin(a) ** 2) * WF;
+  function paperR(a, v) {
+    const base = TIP_R + (BASE_R * WF - TIP_R) * v;
+    const wing = (rimR(a) - BASE_R * WF) * smooth(0.5, 1, v);
+    return (base + wing) * (1 + 0.03 * v * Math.cos(9 * a + 0.7));
+  }
+  function paperPt(a, v, out) {
+    const r = paperR(a, v);
+    out[0] = r * Math.sin(a); out[1] = TIP_Y + (rimY(a) - TIP_Y) * v; out[2] = r * Math.cos(a);
+    return out;
+  }
+  const paperV = (a, y) => (y - TIP_Y) / (rimY(a) - TIP_Y);
+
+  // the peonies
+  const PALETTES = [
+    { w: 5, h: 345, s: 80, hIn: 338, sIn: 82, l0: 42, l1: 90 },  // blush pink
+    { w: 4, h: 335, s: 72, hIn: 328, sIn: 76, l0: 36, l1: 84 },  // rose
+    { w: 3, h: 8,   s: 85, hIn: -4,  sIn: 84, l0: 46, l1: 88 },  // coral
+    { w: 3, h: 40,  s: 45, hIn: 350, sIn: 60, l0: 66, l1: 98 },  // cream with a blush heart
+    { w: 3, h: 335, s: 25, hIn: 340, sIn: 45, l0: 70, l1: 98 },  // white
+    { w: 4, h: 322, s: 85, hIn: 316, sIn: 86, l0: 36, l1: 82 },  // fuchsia
+    { w: 2, h: 300, s: 78, hIn: 296, sIn: 80, l0: 40, l1: 84 },  // magenta
+    { w: 2, h: 275, s: 62, hIn: 270, sIn: 66, l0: 42, l1: 84 },  // violet
+    { w: 2, h: 48,  s: 90, hIn: 40,  sIn: 92, l0: 48, l1: 90 },  // yellow
+    { w: 2, h: 290, s: 50, hIn: 300, sIn: 55, l0: 56, l1: 92 },  // lilac
+  ];
+  function pickPalette() {
+    let total = 0;
+    for (const p of PALETTES) total += p.w;
+    let x = rand() * total;
+    for (const p of PALETTES) { if ((x -= p.w) < 0) return p; }
+    return PALETTES[0];
+  }
+
+  let DOME, heads = [], leaves = [], sprigs = [];
+  let TAB = {};
+
+  const norm3 = (v) => { const m = Math.hypot(v[0], v[1], v[2]) || 1; return [v[0] / m, v[1] / m, v[2] / m]; };
+  const cross3 = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+  // radius of the dome ellipsoid in direction d
+  const domeR = (d) => 1 / Math.sqrt((d[0] / DOME.rx) ** 2 + (d[1] / DOME.ry) ** 2 + (d[2] / DOME.rz) ** 2);
+  function randDir(elMin, elMax) {
+    const el = Math.asin(rr(Math.sin(elMin), Math.sin(elMax)));
+    const az = rr(0, TAU);
+    return [Math.cos(el) * Math.cos(az), Math.sin(el), Math.cos(el) * Math.sin(az)];
+  }
+
+  function makeHead(dir, R, inset) {
+    const Rd = domeR(dir);
+    const c = [dir[0] * (Rd - R * inset), DOME.cy + dir[1] * (Rd - R * inset), dir[2] * (Rd - R * inset)];
+    const f = norm3([dir[0] + rr(-0.15, 0.15), dir[1] + rr(-0.1, 0.2), dir[2] + rr(-0.15, 0.15)]);
+    const up = Math.abs(f[1]) > 0.9 ? [1, 0, 0] : [0, 1, 0];
+    const e1 = norm3(cross3(up, f));
+    const e2 = cross3(f, e1);
+    const golden = rand() < 0.28;
+    const pal = pickPalette();
+    const nR = 4, rb = [], amp = [], k = [], ph = [];
+    const w = rr(0.5, 0.6);
+    const st = golden ? rr(0.28, 0.36) : 0;
+    for (let i = 0; i < nR; i++) {
+      rb.push(st + w * (i + 1) * (1 + 0.08 * i));
+      amp.push(rr(0.1, 0.16) * (1 + 0.15 * i));
+      k.push(5 + 2 * i + (rand() < 0.5 ? 1 : 0));
+      ph.push(rr(0, TAU));
+    }
+    return {
+      c, R, f, e1, e2, golden, stCos: Math.cos(st), pal, rb, amp, k, ph, nR,
+      tab: 0, t0: 0, dur: rr(1.0, 1.3), seed: rr(0, 100),
+    };
+  }
+
+  function buildLayout() {
+    seed = SEED0;
+    TCH.length = 0; TCO.length = 0;
+    heads = []; leaves = []; sprigs = [];
+    DOME = { cy: 0.12, rx: 1.02 * WF, ry: 0.74, rz: 1.02 * WF };
+
+    // big heads packed on the dome (one right on top), then smaller ones tucked into the gaps
+    let tries = 0;
+    while (heads.length < 22 && tries++ < 6000) {
+      // (uniform in elevation, not area: the top of the dome needs its share of heads)
+      const el = rr(-0.16, Math.PI / 2), az = rr(0, TAU);
+      const dir = heads.length ? [Math.cos(el) * Math.cos(az), Math.sin(el), Math.cos(el) * Math.sin(az)] : norm3([rr(-0.1, 0.1), 1, rr(-0.1, 0.1)]);
+      const R = rr(0.3, 0.38);
+      const h = makeHead(dir, R, 0.95);
+      let ok = true;
+      for (const o of heads) if (Math.hypot(o.c[0] - h.c[0], o.c[1] - h.c[1], o.c[2] - h.c[2]) < (o.R + h.R) * 0.86) { ok = false; break; }
+      if (ok) heads.push(h);
+    }
+    tries = 0;
+    let fillers = 0;
+    while (fillers < 14 && tries++ < 4000) {
+      const dir = randDir(-0.1, Math.PI / 2);
+      const R = rr(0.17, 0.23);
+      const h = makeHead(dir, R, 1.4);
+      let ok = true;
+      for (const o of heads) if (Math.hypot(o.c[0] - h.c[0], o.c[1] - h.c[1], o.c[2] - h.c[2]) < (o.R + h.R) * 0.74) { ok = false; break; }
+      if (ok) { heads.push(h); fillers++; }
+    }
+    // neighbouring heads get different colours so each one reads on its own
+    for (let i = 0; i < heads.length; i++) {
+      const h = heads[i];
+      for (let attempt = 0; attempt < 8; attempt++) {
+        let clash = false;
+        for (let j = 0; j < i; j++) {
+          const o = heads[j];
+          if (o.pal === h.pal && Math.hypot(o.c[0] - h.c[0], o.c[1] - h.c[1], o.c[2] - h.c[2]) < (o.R + h.R) * 1.25) { clash = true; break; }
+        }
+        if (!clash) break;
+        h.pal = pickPalette();
+      }
+    }
+    // bloom order: random, staggered over ~2 seconds
+    const order = heads.map((h, i) => i).sort(() => rand() - 0.5);
+    order.forEach((idx, n) => { heads[idx].t0 = 0.9 + (n / heads.length) * 2.0 + rr(0, 0.15); });
+    for (const h of heads) {
+      const p = h.pal;
+      h.tab = TCH.length;
+      makeSub(":=+e@@", p.h, p.s, p.l0, p.l1);                 // outer petals
+      makeSub(":=+o@@", p.hIn, p.sIn, p.l0 - 8, p.l1 - 6);     // heart of the flower: tight little curls
+      makeSub(".'*o*0", 45, 92, 42, 82);                       // golden stamens
+      makeSub("-:=+**", 125, 42, 20, 46);                      // calyx / back of the head
+    }
+
+    // leaves: a ruff around the base of the dome, a few tucked higher up
+    const nRing = Math.round(9 * WF);
+    for (let i = 0; i < nRing; i++) {
+      const az = (i / nRing) * TAU + rr(-0.2, 0.2);
+      const el = rr(-0.12, 0.08);
+      const dir = [Math.cos(el) * Math.cos(az), Math.sin(el), Math.cos(el) * Math.sin(az)];
+      const Rd = domeR(dir) * 0.78;
+      const base = [dir[0] * Rd, DOME.cy + dir[1] * Rd, dir[2] * Rd];
+      // leaves stand up with their faces turned outward
+      const d = norm3([dir[0] * 0.55 + rr(-0.15, 0.15), 1 + rr(-0.15, 0.2), dir[2] * 0.55 + rr(-0.15, 0.15)]);
+      leaves.push({ base, d, roll: rr(-0.9, 0.9), L: rr(0.36, 0.5), w: rr(0.13, 0.17), curl: rr(-0.3, 0.05), t0: rr(1.1, 2.6), dur: 0.8 });
+    }
+    for (let i = 0; i < 5; i++) {
+      const dir = randDir(0.1, 0.6);
+      const Rd = domeR(dir) * 0.72;
+      const base = [dir[0] * Rd, DOME.cy + dir[1] * Rd, dir[2] * Rd];
+      const d = norm3([dir[0] * 0.8 + rr(-0.3, 0.3), 0.6 + rr(-0.1, 0.2), dir[2] * 0.8 + rr(-0.3, 0.3)]);
+      leaves.push({ base, d, roll: rr(-0.6, 0.6), L: rr(0.3, 0.42), w: rr(0.09, 0.12), curl: rr(-0.2, 0.2), t0: rr(1.5, 3.0), dur: 0.8 });
+    }
+
+    // baby's breath: little clouds of white dots poking out between the heads
+    tries = 0;
+    while (sprigs.length < 8 && tries++ < 800) {
+      const dir = randDir(0.05, 1.25);
+      const Rd = domeR(dir);
+      const p = [dir[0] * (Rd + 0.02), DOME.cy + dir[1] * (Rd + 0.02), dir[2] * (Rd + 0.02)];
+      let ok = true;
+      for (const h of heads) if (Math.hypot(h.c[0] - p[0], h.c[1] - p[1], h.c[2] - p[2]) < h.R * 1.05) { ok = false; break; }
+      if (ok) sprigs.push({ c: p, R: rr(0.07, 0.11), t0: rr(2.4, 3.2), dur: 0.7 });
+    }
+
+    TAB = {
+      paper: TCH.length, core: 0, leaf: 0, ribbon: 0, breath: 0,
+    };
+    makeSub("-=+#%@", 33, 48, 30, 74);     // kraft paper, outside
+    makeSub("-=+#%@", 30, 36, 16, 40);     // kraft paper, inside (darker)
+    TAB.core = TCH.length;
+    makeSub(".:-=+*", 128, 40, 14, 42);    // leafy filler inside the dome
+    makeSub(".:*o*O", 50, 25, 72, 96);     // white specks in it
+    TAB.leaf = TCH.length;
+    makeSub("-:=+*#", 125, 45, 20, 56);
+    TAB.ribbon = TCH.length;
+    makeSub("-=++*@", 352, 88, 40, 72);    // the band
+    makeSub("=+*@@@", 348, 92, 58, 88);    // bow and tails, a brighter pink
+    TAB.breath = TCH.length;
+    makeSub(".*o*o@", 48, 30, 78, 99);
+  }
+
+  /* ---------------- point clouds (built per resize, in object space) ----------------
+     Everything except the peony heads is a point cloud: x y z nx ny nz per point,
+     plus a tone byte (sub-material << 6 | base brightness). Heads are analytic
+     spheres, ray-cast per cell, so they never show holes. */
+  let P = new Float32Array(0), T = new Uint8Array(0), objects = [];
+  let pts = [], tones = [];
+  const toneOf = (sub, b) => (sub << 6) | clamp(Math.round(b * 63), 0, 63);
+  function beginObj(props) {
+    const o = Object.assign({ start: tones.length, end: 0, cx: 0, cy: 0, cz: 0, sided: 1, bias: 0, zbias: 0, t0: 0, dur: 1, kind: "" }, props);
+    objects.push(o);
+    return o;
+  }
+  function endObj(o) { o.end = tones.length; }
+  function pushPt(o, x, y, z, nx, ny, nz, tone) {
+    pts.push(x - o.cx, y - o.cy, z - o.cz, nx, ny, nz);
+    tones.push(tone);
+  }
+
+  function addPaper(sp) {
+    const o = beginObj({ kind: "paper", tab: TAB.paper, sided: 0, clip: true });
+    const slant = Math.hypot(1.0 * WF, 0.4 - TIP_Y);
+    const nv = Math.ceil(slant / sp);
+    const pa = [0, 0, 0], pb = [0, 0, 0], pc = [0, 0, 0], pd = [0, 0, 0];
+    const e = 0.004;
+    for (let i = 0; i <= nv; i++) {
+      const v = i / nv;
+      let rmax = 0;
+      for (let a = 0; a < TAU; a += 0.3) rmax = Math.max(rmax, paperR(a, v));
+      const na = Math.max(10, Math.ceil((TAU * rmax) / sp));
+      const off = (i & 1) * 0.5;
+      for (let j = 0; j < na; j++) {
+        const a = ((j + off) / na) * TAU;
+        paperPt(a, v, pa);
+        paperPt(a + e, v, pb); paperPt(a - e, v, pc);
+        const da = [pb[0] - pc[0], pb[1] - pc[1], pb[2] - pc[2]];
+        paperPt(a, Math.min(1, v + e), pb); paperPt(a, Math.max(0, v - e), pd);
+        const dv = [pb[0] - pd[0], pb[1] - pd[1], pb[2] - pd[2]];
+        const n = norm3(cross3(da, dv));
+        // pleats: each fold has a lit face and a shadowed face
+        const phs = fract(((a + 0.11) * 9) / TAU);
+        const crease = Math.abs(phs * 2 - 1);
+        const b = 0.3 + (phs < 0.5 ? 0.22 : 0) + 0.18 * (1 - crease) + 0.12 * v;
+        pushPt(o, pa[0], pa[1], pa[2], n[0], n[1], n[2], toneOf(0, b));
+      }
+    }
+    endObj(o);
+  }
+
+  function addSphereCloud(o, c, R, sp, toneFn) {
+    const N = Math.max(12, Math.ceil((4 * Math.PI * R * R * 1.155) / (sp * sp)));
+    const ga = Math.PI * (3 - Math.sqrt(5));
+    for (let i = 0; i < N; i++) {
+      const y = 1 - (2 * (i + 0.5)) / N;
+      const rad = Math.sqrt(1 - y * y);
+      const th = i * ga;
+      const nx = rad * Math.cos(th), ny = y, nz = rad * Math.sin(th);
+      const tone = toneFn(nx, ny, nz, i);
+      if (tone < 0) continue;
+      pushPt(o, c[0] + nx * R, c[1] + ny * R, c[2] + nz * R, nx, ny, nz, tone);
+    }
+  }
+
+  function addCore(sp) {
+    const o = beginObj({ kind: "core", tab: TAB.core, sided: 1, clip: true, bias: -0.05 });
+    const rx = DOME.rx * 0.68, ry = DOME.ry * 0.7, rz = DOME.rz * 0.68;
+    const N = Math.ceil((4 * Math.PI * rx * ry * 1.155) / (sp * sp * 1.3));
+    const ga = Math.PI * (3 - Math.sqrt(5));
+    for (let i = 0; i < N; i++) {
+      const y = 1 - (2 * (i + 0.5)) / N;
+      const rad = Math.sqrt(1 - y * y);
+      const th = i * ga;
+      const ux = rad * Math.cos(th), uy = y, uz = rad * Math.sin(th);
+      const n = norm3([ux / rx, uy / ry, uz / rz]);
+      const h = hash3(ux * 3, uy * 3, uz * 3);
+      const tone = h < 0.07 ? toneOf(1, hash3(uy, uz, ux)) : toneOf(0, 0.1 + 0.5 * hash3(uz, ux, uy));
+      pushPt(o, ux * rx, DOME.cy + uy * ry, uz * rz, n[0], n[1], n[2], tone);
+    }
+    endObj(o);
+  }
+
+  // a thin curved sheet (leaf, bow loop): base b, direction d, across-vector s
+  function addSheet(o, b, d, s, L, wmax, curl, sp, toneFn) {
+    const n = cross3(d, s);
+    const nu = Math.max(2, Math.ceil(L / sp));
+    for (let i = 0; i <= nu; i++) {
+      const u = i / nu;
+      const w = wmax * Math.pow(Math.sin(Math.PI * Math.pow(u, 0.8)), 0.8);
+      const nv = Math.max(1, Math.ceil((2 * w) / sp));
+      for (let j = 0; j <= nv; j++) {
+        const v = (j / nv) * 2 - 1;
+        const lift = curl * L * u * u + 0.3 * w * v * v;
+        const x = b[0] + d[0] * u * L + s[0] * v * w + n[0] * lift;
+        const y = b[1] + d[1] * u * L + s[1] * v * w + n[1] * lift;
+        const z = b[2] + d[2] * u * L + s[2] * v * w + n[2] * lift;
+        const nn = norm3([n[0] - d[0] * 2 * curl * u - s[0] * 0.6 * v, n[1] - d[1] * 2 * curl * u - s[1] * 0.6 * v, n[2] - d[2] * 2 * curl * u - s[2] * 0.6 * v]);
+        pushPt(o, x, y, z, nn[0], nn[1], nn[2], toneFn(u, v));
+      }
+    }
+  }
+  const leafTone = (u, v) => toneOf(0, Math.abs(v) < 0.14 && u < 0.85 ? 0.12 : 0.32 + 0.32 * (1 - Math.abs(v)) + 0.1 * (1 - u));
+
+  function addLeaves(sp) {
+    for (const lf of leaves) {
+      const o = beginObj({ kind: "grow", tab: TAB.leaf, sided: 2, cx: lf.base[0], cy: lf.base[1], cz: lf.base[2], t0: lf.t0, dur: lf.dur });
+      const up = Math.abs(lf.d[1]) > 0.9 ? [1, 0, 0] : [0, 1, 0];
+      let s = norm3(cross3(up, lf.d));
+      const n0 = cross3(lf.d, s);
+      const cr = Math.cos(lf.roll), sr = Math.sin(lf.roll);
+      s = [s[0] * cr + n0[0] * sr, s[1] * cr + n0[1] * sr, s[2] * cr + n0[2] * sr];
+      addSheet(o, lf.base, lf.d, s, lf.L, lf.w, lf.curl, sp, leafTone);
+      endObj(o);
+    }
+  }
+
+  function addSprigs(sp) {
+    for (const sg of sprigs) {
+      const o = beginObj({ kind: "grow", tab: TAB.breath, sided: 1, cx: sg.c[0], cy: sg.c[1], cz: sg.c[2], t0: sg.t0, dur: sg.dur });
+      addSphereCloud(o, sg.c, sg.R, sp * 2.3, (nx, ny, nz, i) => (hash3(i, nx, ny) < 0.6 ? toneOf(0, 0.3 + 0.7 * hash3(nz, i, nx)) : -1));
+      // a few more dots inside the cloud
+      addSphereCloud(o, sg.c, sg.R * 0.55, sp * 2.6, (nx, ny, nz, i) => toneOf(0, 0.2 + 0.6 * hash3(i, nz, ny)));
+      endObj(o);
+    }
+  }
+
+  function addRibbon(sp) {
+    if (!SHOW_BOW) return;
+    const KY = -0.74;     // the neck of the cone, where the ribbon is tied
+    const o = beginObj({ kind: "ribbon", tab: TAB.ribbon, sided: 1, cx: 0, cy: KY, cz: paperR(0, paperV(0, KY)) + 0.02, t0: 1.4, dur: 0.55, zbias: 0.05 });
+    // band around the cone
+    const y0 = KY - 0.07, y1 = KY + 0.07;
+    const ny_ = Math.max(3, Math.ceil((y1 - y0) / (sp * 0.9)));
+    for (let i = 0; i <= ny_; i++) {
+      const y = lerp(y0, y1, i / ny_);
+      const r0 = paperR(0, paperV(0, y)) * 1.07;
+      const na = Math.ceil((TAU * r0) / sp);
+      for (let j = 0; j < na; j++) {
+        const a = ((j + (i & 1) * 0.5) / na) * TAU;
+        const r = paperR(a, paperV(a, y)) * 1.07;
+        const nx = Math.sin(a) * 0.92, nz = Math.cos(a) * 0.92, ny = 0.38;
+        const b = 0.3 + 0.25 * Math.abs(Math.sin(i / ny_ * Math.PI)) + 0.08 * Math.cos(a * 18);
+        pushPt(o, r * Math.sin(a), y, r * Math.cos(a), nx, ny, nz, toneOf(0, b));
+      }
+    }
+    // tails hanging down the front of the cone
+    for (const side of [-1, 1]) {
+      const yEnd = KY - (side < 0 ? 0.72 : 0.62);
+      const ny2 = Math.ceil((KY - yEnd) / (sp * 0.85));
+      for (let i = 0; i <= ny2; i++) {
+        const t = i / ny2;
+        const y = lerp(KY - 0.05, yEnd, t);
+        const r = paperR(0, paperV(0, y)) * 1.09;
+        const centre = side * (0.05 + 0.12 * t + 0.025 * Math.sin(4 * t + side));
+        const width = 0.075 * (1 - 0.3 * t);
+        const nw = Math.max(1, Math.ceil(width / (sp * 0.8)));
+        for (let j = 0; j <= nw; j++) {
+          const lat = centre + (j / nw - 0.5) * width;
+          const a = lat / r;
+          const b = 0.22 + 0.3 * (1 - Math.abs(j / nw - 0.5) * 2) + 0.12 * Math.cos(t * 9 + side);
+          pushPt(o, r * Math.sin(a), y, r * Math.cos(a), Math.sin(a) * 0.95, 0.3, Math.cos(a) * 0.95, toneOf(1, b));
+        }
+      }
+    }
+    endObj(o);
+    // the bow: a knot and two loops, sitting proud of the paper
+    const rk = paperR(0, paperV(0, KY)) + 0.05;
+    const ob = beginObj({ kind: "ribbon", tab: TAB.ribbon, sided: 2, cx: 0, cy: KY, cz: rk, t0: 1.6, dur: 0.6, zbias: 0.12, bias: 0.08 });
+    const knot = [0, KY, rk];
+    addSphereCloud(ob, knot, 0.05, sp, (nx, ny, nz) => toneOf(1, 0.15 + 0.3 * ny + 0.2 * nz));
+    for (const side of [-1, 1]) {
+      const d = norm3([side, 0.5, 0.15]);
+      const s = norm3(cross3(d, [0, 0, 1]));
+      addSheet(ob, [side * 0.03, KY + 0.01, rk - 0.02], d, s, 0.22, 0.08, 0.5, sp, (u, v) => toneOf(1, Math.abs(v) > 0.75 ? 0.02 : 0.2 + 0.3 * (1 - Math.abs(v)) + 0.12 * Math.sin(u * Math.PI)));
+    }
+    endObj(ob);
+  }
+
+  function buildGeometry() {
+    const sp = (0.5 * cw) / scale;
+    pts = []; tones = []; objects = [];
+    addPaper(sp);
+    addCore(sp);
+    addRibbon(sp);
+    addLeaves(sp);
+    addSprigs(sp);
+    P = Float32Array.from(pts);
+    T = Uint8Array.from(tones);
+    pts = []; tones = [];
+  }
+
+  /* ---------------- rendering the scene ---------------- */
+  // per-frame transform state
+  let cR = 1, sR = 0, cT = 1, sT = 0;      // rotation (around y) and tilt (around x)
+  let Vx = 0, Vy = 0, Vz = 1;              // view direction in object space
+  let Lx = 0, Ly = 0, Lz = 1;              // light direction in object space
+  function toLocal(x, y, z) {
+    const y1 = y * cT + z * sT, z1 = -y * sT + z * cT;
+    return [x * cR - z1 * sR, y1, x * sR + z1 * cR];
+  }
+  function toWorld(x, y, z) {
+    const x1 = x * cR + z * sR, z1 = -x * sR + z * cR;
+    return [x1, y * cT - z1 * sT, y * sT + z1 * cT];
+  }
+
+  function drawPoints(o, s, clipY) {
+    const [Cx, Cy, Cz] = toWorld(o.cx, o.cy, o.cz);
+    const kx = scale / cw, ky = scale / ch, ox = OX / cw, oy = OY / ch;
+    const sided = o.sided, tab = o.tab, bias = o.bias, zbias = o.zbias;
+    const n1 = o.end;
+    for (let p = o.start; p < n1; p++) {
+      const j = p * 6;
+      const py0 = P[j + 1];
+      if (py0 > clipY) continue;
+      const nx = P[j + 3], ny = P[j + 4], nz = P[j + 5];
+      const vd = nx * Vx + ny * Vy + nz * Vz;
+      if (sided === 1 && vd < -0.05) continue;
+      const px0 = P[j], pz0 = P[j + 2];
+      const x1 = px0 * cR + pz0 * sR, z1 = -px0 * sR + pz0 * cR;
+      const X = Cx + s * x1, Y = Cy + s * (py0 * cT - z1 * sT), Z = Cz + s * (py0 * sT + z1 * cT) + zbias;
+      const fc = X * kx + ox, fr = oy - Y * ky;
+      if (fc < 0 || fr < 0 || fc >= cols || fr >= rows) continue;
+      const i = (fr | 0) * cols + (fc | 0);
+      if (Z <= zb[i]) continue;
+      zb[i] = Z;
+      const tone = T[p];
+      let sub = tone >> 6;
+      let l = nx * Lx + ny * Ly + nz * Lz;
+      if (vd < 0) { if (sided === 2) l = -l; else if (sided === 0) sub++; }
+      let b = (tone & 63) / 63 + 0.3 * l + bias - 0.1 * clamp(-Z, 0, 1);
+      const lvl = b <= 0 ? 0 : b >= 1 ? NB - 1 : (b * NB) | 0;
+      const idx = tab + sub * NB + lvl;
+      bufC[i] = TCH[idx];
+      bufK[i] = TCO[idx];
+    }
+  }
+
+  function drawHead(f, s) {
+    const R = f.R * s;
+    const [Cx, Cy, Cz] = toWorld(f.c[0], f.c[1], f.c[2]);
+    const Rs = R * scale;
+    const pcx = OX + Cx * scale, pcy = OY - Cy * scale;
+    const c0 = Math.max(0, Math.floor((pcx - Rs) / cw)), c1 = Math.min(cols - 1, Math.ceil((pcx + Rs) / cw));
+    const r0 = Math.max(0, Math.floor((pcy - Rs) / ch)), r1 = Math.min(rows - 1, Math.ceil((pcy + Rs) / ch));
+    if (c0 > c1 || r0 > r1) return;
+    const R2 = R * R, invR = 1 / R;
+    const fx = f.f[0], fy = f.f[1], fz = f.f[2];
+    const e1 = f.e1, e2 = f.e2, rb = f.rb, amp = f.amp, kk = f.k, ph = f.ph, nR = f.nR;
+    const golden = f.golden, stCos = f.stCos, tab = f.tab;
+    const depthDark = 0.1 * clamp(-Cz, 0, 1);
+    for (let r = r0; r <= r1; r++) {
+      const dy = (OY - (r + 0.5) * ch) / scale - Cy;
+      const dy2 = dy * dy;
+      if (dy2 > R2) continue;
+      const rowBase = r * cols;
+      for (let c = c0; c <= c1; c++) {
+        const dx = ((c + 0.5) * cw - OX) / scale - Cx;
+        const d2 = dx * dx + dy2;
+        if (d2 > R2) continue;
+        const dz = Math.sqrt(R2 - d2);
+        const Z = Cz + dz;
+        const i = rowBase + c;
+        if (Z <= zb[i]) continue;
+        zb[i] = Z;
+        // world-space normal and lighting
+        const wx = dx * invR, wy = dy * invR, wz = dz * invR;
+        const light = wx * LW[0] + wy * LW[1] + wz * LW[2];
+        // the same normal in the flower's own frame, where the petals live
+        const y1 = wy * cT + wz * sT, z1 = -wy * sT + wz * cT;
+        const lx = wx * cR - z1 * sR, ly = y1, lz = wx * sR + z1 * cR;
+        const cp = lx * fx + ly * fy + lz * fz;
+        let sub, b0;
+        if (golden && cp > stCos) {
+          sub = 2;
+          b0 = 0.25 + 0.65 * hash3(lx * 7 + f.seed, ly * 7, lz * 7);
+        } else if (cp < -0.67) {
+          sub = 3;
+          b0 = 0.3 + 0.5 * clamp((-cp - 0.67) / 0.33, 0, 1);
+        } else {
+          const polar = Math.acos(cp);
+          const az = Math.atan2(lx * e2[0] + ly * e2[1] + lz * e2[2], lx * e1[0] + ly * e1[1] + lz * e1[2]);
+          let inner = golden ? Math.acos(stCos) : 0, ring = nR - 1, sPos = 1, lobe = 0;
+          for (let q = 0; q < nR; q++) {
+            const co = Math.cos(kk[q] * az + ph[q]);
+            const outer = rb[q] + amp[q] * co;
+            if (polar < outer || q === nR - 1) {
+              ring = q; lobe = co;
+              sPos = clamp((polar - inner) / (outer - inner), 0, 1);
+              break;
+            }
+            inner = outer;
+          }
+          sub = ring < 2 ? 1 : 0;
+          // dark groove where a ring tucks under the one inside it, bright ruffled edge,
+          // and a shadow in the notch between neighbouring petals
+          b0 = sPos < 0.16 ? 0.06 : 0.22 + 0.62 * Math.pow((sPos - 0.16) / 0.84, 1.1) + 0.22 * lobe * sPos - (ring < 2 ? 0.05 : 0);
+        }
+        // the silhouette of each head goes dark so neighbouring flowers read apart
+        const rim = wz < 0.34 ? (1 - wz / 0.34) : 0;
+        const b = wz < 0.2 ? 0 : b0 + 0.2 * light + 0.06 - depthDark - 0.45 * rim * rim;
+        const lvl = b <= 0 ? 0 : b >= 1 ? NB - 1 : (b * NB) | 0;
+        const idx = tab + sub * NB + lvl;
+        bufC[i] = TCH[idx];
+        bufK[i] = TCO[idx];
+      }
+    }
+  }
+
+  /* ---------------- sky, hearts, sparkles, bear ---------------- */
+  let sparkles = [], particles = [];
+  function makeSky() {
+    sparkles = [];
+    const n = Math.round(NC * 0.0045);
+    for (let i = 0; i < n; i++) {
+      sparkles.push({ c: (rand() * cols) | 0, r: (rand() * rows) | 0, ph: rr(0, TAU), sp: rr(0.4, 1.4), blue: rand() < 0.5 });
+    }
+  }
+  function drawSparkles(t) {
+    for (const s of sparkles) {
+      const v = reduceMotion ? 0.7 : Math.sin(t * s.sp + s.ph);
+      if (v < 0.15) continue;
+      const i = s.r * cols + s.c;
+      if (bufK[i]) continue;
+      bufC[i] = v > 0.6 ? code("+") : code(".");
+      bufK[i] = s.blue ? col(215, 70, 55 + 30 * v) : col(220, 30, 70 + 28 * v);
+    }
+  }
+
+  function drawSprite(lines, c0, r0, colorFor, solidRows) {
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      const r = r0 + i;
+      if (r < 0 || r >= rows) continue;
+      const first = line.search(/\S/);
+      if (first < 0) continue;
+      let last = line.length - 1;
+      while (line[last] === " ") last--;
+      for (let j = first; j <= last; j++) {
+        const c = c0 + j;
+        if (c < 0 || c >= cols) continue;
+        const chr = line[j];
+        if (chr === " ") { if (i < solidRows) bufK[r * cols + c] = 0; continue; }
+        const k = colorFor(chr, i, j);
+        if (k) put(c, r, code(chr), k);
+      }
+    }
+  }
+
+  const BEAR = [
+    "  .-.       .-.  ",
+    " ( (`-.___.-') ) ",
+    "  '-/       \\-'  ",
+    "   |  o   o  |   ",
+    "   |,   v   ,|   ",
+    "  _\\   \\_/   /_  ",
+    " (__)`-----'(__) ",
+  ];
+  const bearW = BEAR[0].length, bearH = BEAR.length;
+  function bearBox() {
+    // bottom-left corner (the hosting badge lives bottom-right)
+    const c0 = Math.max(1, Math.round(cols * 0.04));
+    const bottom = Math.floor(H / ch) - (coarse ? 1 : 0); // keep clear of the phone's home bar
+    return { c0, r0: bottom - bearH, bottom, x0: c0 * cw, y0: (bottom - bearH) * ch, x1: (c0 + bearW) * cw, y1: H };
+  }
+
+  let bearBlinkAt = 4;
+  const bearPeekStart = 3.4;
+  function drawBear(t) {
+    if (!SHOW_BEAR) return;
+    const p = reduceMotion ? 1 : easeOut(clamp((t - bearPeekStart) / 1.4, 0, 1));
+    if (p <= 0) return;
+    const bb = bearBox();
+    const r0 = bb.bottom - Math.round(bearH * p);
+    if (t > bearBlinkAt + 0.16) bearBlinkAt = t + rr(2.5, 6);
+    const blinking = t > bearBlinkAt;
+    const white = col(205, 45, 93), shade = col(210, 30, 76), eye = col(220, 25, 64), blush = col(345, 80, 74);
+    for (let i = 0; i < bearH; i++) {
+      const r = r0 + i;
+      if (r >= bb.bottom) break;
+      let line = BEAR[i];
+      if (blinking) line = line.replace(/o/g, "-");
+      drawSprite([line], bb.c0, r, (chr, ii, j) => {
+        if (BEAR[i][j] === "o" || chr === "v") return eye;
+        if (chr === ",") return blush;
+        if (i >= bearH - 2 && (chr === "_" || chr === "-")) return shade;
+        return white;
+      }, 1);
+    }
+  }
+
+  let nextHeart = 3;
+  function stepParticles(dt, t) {
+    if (!reduceMotion && t > nextHeart && particles.length < 60) {
+      nextHeart = t + rr(0.35, 0.8);
+      particles.push({
+        kind: "float", x: rr(0.02, 0.98) * W, y: H + ch, vx: 0, vy: -rr(16, 34), amp: rr(4, 14), fq: rr(0.5, 1.2), ph: rr(0, TAU),
+        life: 0, max: rr(14, 24), h: rr(330, 352), s: rr(70, 90), l: rr(55, 78),
+      });
+    }
+    for (let i = particles.length - 1; i >= 0; i--) {
+      const p = particles[i];
+      p.life += dt;
+      if (p.kind === "float") {
+        p.y += p.vy * dt;
+        p.x += Math.cos(t * p.fq + p.ph) * p.amp * dt;
+        if (p.life > p.max || p.y < -ch) particles.splice(i, 1);
+      } else if (p.kind === "burst") {
+        p.vy += 45 * dt;
+        p.vx *= 1 - 1.5 * dt;
+        p.x += p.vx * dt; p.y += p.vy * dt;
+        if (p.life > p.max) particles.splice(i, 1);
+      } else {
+        p.y += p.vy * dt;
+        p.x += Math.sin(p.life * 3 + p.ph) * 12 * dt;
+        if (p.life > p.max) particles.splice(i, 1);
+      }
+    }
+  }
+  function drawParticles(t) {
+    for (const p of particles) {
+      const c = Math.floor(p.x / cw), r = Math.floor(p.y / ch);
+      if (p.kind === "float") {
+        const fade = Math.min(1, p.life / 1.5, (p.max - p.life) / 2);
+        if (c < 0 || r < 0 || c >= cols || r >= rows) continue;
+        const i = r * cols + c;
+        if (bufK[i]) continue; // the ambient hearts drift behind the bouquet
+        bufC[i] = C_HEART; bufK[i] = col(p.h, p.s, p.l, fade);
+      } else if (p.kind === "burst") {
+        const fade = Math.min(1, (p.max - p.life) / 0.7);
+        put(c, r, C_HEART, col(p.h, 85, p.l, fade));
+      } else {
+        const fade = Math.min(1, (p.max - p.life) / 0.8);
+        const k = col(345, 85, 72, fade);
+        put(c, r, code("<"), k);
+        put(c + 1, r, code("3"), k);
+      }
+    }
+  }
+  function heartBurst(x, y, n) {
+    for (let i = 0; i < n; i++) {
+      const a = rr(-1.1, 1.1);
+      const v = rr(50, 120);
+      particles.push({ kind: "burst", x: x + rr(-6, 6), y: y - rr(0, 8), vx: Math.sin(a) * v, vy: -Math.cos(a) * v - 20, life: 0, max: rr(1.3, 2.2), h: rr(330, 352), l: rr(58, 80) });
+    }
+  }
+
+  /* ---------------- the spin ---------------- */
+  let theta = -0.5, omega = 0;
+  const autoOmega = TAU / (reduceMotion ? SPIN_SECONDS * 9 : SPIN_SECONDS);
+  let drag = null;
+  function stepSpin(dt, t) {
+    if (drag) { omega = drag.v; return; }
+    omega += (autoOmega - omega) * Math.min(1, dt * 1.1);
+    theta += omega * dt;
+    if (theta > TAU) theta -= TAU;
+    if (theta < 0) theta += TAU;
+  }
+
+  /* ---------------- frame ---------------- */
+  function step(t, dt) {
+    stepSpin(dt, t);
+    stepParticles(dt, t);
+  }
+
+  function draw(t) {
+    bufK.fill(0);
+    zb.fill(-1e9);
+    cR = Math.cos(theta); sR = Math.sin(theta);
+    const tilt = TILT + (reduceMotion ? 0 : 0.02 * Math.sin(t * 0.45));
+    cT = Math.cos(tilt); sT = Math.sin(tilt);
+    [Vx, Vy, Vz] = toLocal(0, 0, 1);
+    [Lx, Ly, Lz] = toLocal(LW[0], LW[1], LW[2]);
+
+    // paper + filler rise up out of nothing, then the flowers bloom over them
+    const unwrap = easeOut(clamp((t - 0.2) / 1.2, 0, 1));
+    const clipY = unwrap <= 0 ? -99 : TIP_Y + unwrap * (0.6 - TIP_Y);
+    for (const o of objects) {
+      let s = 1;
+      if (o.kind === "grow" || o.kind === "ribbon") {
+        const a = clamp((t - o.t0) / o.dur, 0, 1);
+        if (a <= 0) continue;
+        s = easeOutBack(a);
+      }
+      drawPoints(o, s, o.clip ? clipY : 99);
+    }
+    for (const f of heads) {
+      const a = clamp((t - f.t0) / f.dur, 0, 1);
+      if (a <= 0) continue;
+      drawHead(f, easeOutBack(a));
+    }
+    drawSparkles(t);
+    drawParticles(t);
+    drawBear(t);
+  }
+
+  // batched by colour: one fillStyle change per colour
+  let counts = new Uint32Array(64), order = new Uint32Array(0);
+  function render() {
+    ctx.clearRect(0, 0, W, H);
+    const K = colorList.length + 1;
+    if (counts.length < K) counts = new Uint32Array(K * 2);
+    else counts.fill(0, 0, K);
+    if (order.length < NC) order = new Uint32Array(NC);
+    let total = 0;
+    for (let i = 0; i < NC; i++) { const k = bufK[i]; if (k) { counts[k]++; total++; } }
+    let acc = 0;
+    for (let k = 1; k < K; k++) { const n = counts[k]; counts[k] = acc; acc += n; }
+    for (let i = 0; i < NC; i++) { const k = bufK[i]; if (k) order[counts[k]++] = i; }
+    let last = -1;
+    const half = ch / 2;
+    for (let n = 0; n < total; n++) {
+      const i = order[n];
+      const k = bufK[i];
+      if (k !== last) { ctx.fillStyle = colorList[k]; last = k; }
+      const r = (i / cols) | 0, c = i - r * cols;
+      ctx.fillText(CHS[bufC[i]], c * cw, r * ch + half);
+    }
+  }
+
+  function drawScene(t, dt) {
+    step(t, dt);
+    draw(t);
+    render();
+  }
+
+  const startTime = performance.now() / 1000;
+  let timeOffset = 0; // only used by the ?t= preview jump
+  const sceneTime = () => performance.now() / 1000 - startTime + timeOffset;
+  let lastFrame = 0;
+  function frame(nowMs) {
+    requestAnimationFrame(frame);
+    if (nowMs - lastFrame < 1000 / 30) return;
+    const dt = Math.min(0.06, (nowMs - lastFrame) / 1000);
+    lastFrame = nowMs;
+    drawScene(sceneTime(), dt);
+  }
+
+  /* ---------------- words ---------------- */
+  const msgEl = document.getElementById("msg");
+  const hintEl = document.getElementById("hint");
+  if (MESSAGE) {
+    setTimeout(() => {
+      msgEl.style.opacity = 1;
+      let n = 0;
+      const typer = setInterval(() => {
+        msgEl.textContent = MESSAGE.slice(0, ++n);
+        if (n >= MESSAGE.length) clearInterval(typer);
+      }, 85);
+    }, 3800);
+  }
+  let hinted = false;
+  hintEl.textContent = (coarse ? "swipe" : "drag") + " to spin \u00b7 " + (coarse ? "tap" : "click") + " for hearts";
+  const hintIn = setTimeout(() => { hintEl.style.opacity = 1; }, 7500);
+  const hintOut = setTimeout(() => { hintEl.style.opacity = 0; }, 16000);
+  function hideHint() {
+    if (hinted) return;
+    hinted = true;
+    clearTimeout(hintIn); clearTimeout(hintOut);
+    hintEl.style.opacity = 0;
+  }
+
+  /* ---------------- interaction: drag to spin, tap for hearts ---------------- */
+  cv.addEventListener("pointerdown", (e) => {
+    if (drag) return;
+    drag = { id: e.pointerId, x0: e.clientX, y0: e.clientY, x: e.clientX, t: performance.now(), t0: performance.now(), v: 0, moved: false };
+    try { cv.setPointerCapture(e.pointerId); } catch (err) { /* ignore */ }
+    cv.classList.add("dragging");
+  });
+  cv.addEventListener("pointermove", (e) => {
+    if (!drag || e.pointerId !== drag.id) return;
+    const now = performance.now();
+    const dx = e.clientX - drag.x;
+    if (Math.abs(e.clientX - drag.x0) > 6 || Math.abs(e.clientY - drag.y0) > 6) drag.moved = true;
+    const dth = dx / (scale * 0.8);
+    theta += dth;
+    const dt = (now - drag.t) / 1000;
+    if (dt > 0.004) drag.v = lerp(drag.v, dth / dt, 0.4);
+    drag.x = e.clientX; drag.t = now;
+    if (drag.moved) hideHint();
+  });
+  function endDrag(e) {
+    if (!drag || e.pointerId !== drag.id) return;
+    const now = performance.now();
+    if (!drag.moved && now - drag.t0 < 500) {
+      const t = sceneTime();
+      const x = e.clientX, y = e.clientY;
+      const bb = bearBox();
+      if (SHOW_BEAR && t > bearPeekStart + 1 && x >= bb.x0 - cw && x <= bb.x1 + cw && y >= bb.y0 - ch) {
+        for (let i = 0; i < 3; i++) {
+          particles.push({ kind: "bear", x: x + rr(-30, 30), y: bb.y0 - rr(0, 20), vy: rr(-55, -35), ph: rr(0, TAU), life: 0, max: rr(1.8, 2.8) });
+        }
+      } else {
+        heartBurst(x, y, 7);
+      }
+      hideHint();
+      omega = 0;
+    } else {
+      omega = now - drag.t > 120 ? 0 : clamp(drag.v, -9, 9);
+    }
+    drag = null;
+    cv.classList.remove("dragging");
+  }
+  cv.addEventListener("pointerup", endDrag);
+  cv.addEventListener("pointercancel", endDrag);
+
+  /* ---------------- go ---------------- */
+  resize();
+  let rt = 0;
+  window.addEventListener("resize", () => {
+    clearTimeout(rt);
+    rt = setTimeout(resize, 120);
+  });
+  // for previews: ?t=8 opens the page as it looks 8 seconds in
+  const jump = parseFloat(new URLSearchParams(location.search).get("t"));
+  if (jump > 0) {
+    for (let tt = 0; tt < jump; tt += 1 / 30) step(tt, 1 / 30);
+    timeOffset = jump - (performance.now() / 1000 - startTime);
+    window.__draw = drawScene;
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
